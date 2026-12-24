@@ -1,11 +1,56 @@
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePath
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
 
-from filelock import AsyncFileLock, AsyncSoftFileLock, BaseAsyncFileLock, Timeout
+from filelock import AsyncFileLock, AsyncSoftFileLock, BaseAsyncFileLock, FileLock, Timeout
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from concurrent.futures import Future
+
+_T = TypeVar("_T")
+
+
+class FailingSubmitExecutor(ThreadPoolExecutor):
+    # Fails one submission after the pool queued the call, as a worker thread that cannot start does.
+    def __init__(self, *, after_call_ran: bool) -> None:
+        super().__init__(max_workers=1)
+        self.fail_next_submit = False
+        self._after_call_ran = after_call_ran
+
+    def submit(self, fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> Future[_T]:
+        future = super().submit(fn, *args, **kwargs)
+        if not self.fail_next_submit:
+            return future
+        self.fail_next_submit = False
+        if self._after_call_ran:
+            future.result(timeout=5)
+        msg = "can't start new thread"
+        raise RuntimeError(msg)
+
+
+def _block_executor(executor_started: threading.Event, release_executor: threading.Event) -> None:
+    executor_started.set()
+    assert release_executor.wait(timeout=5)
+
+
+def assert_file_lock_state(lock_file: str, *, available: bool) -> None:
+    # Probe through a separate lock object: it opens its own handle, which the OS lock treats as another owner.
+    probe = FileLock(lock_file)
+    try:
+        probe.acquire(blocking=False)
+    except Timeout:
+        acquired = False
+    else:
+        acquired = True
+        probe.release()
+    assert acquired == available
 
 
 @pytest.mark.parametrize("lock_type", [AsyncFileLock, AsyncSoftFileLock])
@@ -179,3 +224,61 @@ async def test_coroutine_function(tmp_path: Path) -> None:
     await lock.release()
     assert acquired
     assert released
+
+
+@pytest.mark.asyncio
+async def test_release_whose_submission_failed_never_runs(tmp_path: Path) -> None:
+    with FailingSubmitExecutor(after_call_ran=False) as executor:
+        lock = AsyncFileLock(tmp_path / "a", executor=executor)
+        await lock.acquire()
+        executor_started = threading.Event()
+        release_executor = threading.Event()
+        blocker = executor.submit(_block_executor, executor_started, release_executor)
+        assert executor_started.wait(timeout=5)
+        executor.fail_next_submit = True
+
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            await lock.release()
+        release_executor.set()
+        blocker.result(timeout=5)
+        # The pool has one worker, so it took the call queued behind the blocker before it ran this one.
+        executor.submit(threading.get_ident).result(timeout=5)
+
+        assert (lock.is_locked, lock.lock_counter) == (True, 1)
+        assert_file_lock_state(str(tmp_path / "a"), available=False)
+        await lock.release()
+        assert_file_lock_state(str(tmp_path / "a"), available=True)
+
+
+@pytest.mark.asyncio
+async def test_release_that_ran_before_its_submission_failed_counts(tmp_path: Path) -> None:
+    with FailingSubmitExecutor(after_call_ran=True) as executor:
+        lock = AsyncFileLock(tmp_path / "a", executor=executor)
+        await lock.acquire()
+        executor.fail_next_submit = True
+
+        await lock.release()
+
+        assert (lock.is_locked, lock.lock_counter) == (False, 0)
+        assert_file_lock_state(str(tmp_path / "a"), available=True)
+
+
+@pytest.mark.asyncio
+async def test_acquire_whose_submission_failed_never_runs(tmp_path: Path) -> None:
+    with FailingSubmitExecutor(after_call_ran=False) as executor:
+        lock = AsyncFileLock(tmp_path / "a", executor=executor)
+        executor_started = threading.Event()
+        release_executor = threading.Event()
+        blocker = executor.submit(_block_executor, executor_started, release_executor)
+        assert executor_started.wait(timeout=5)
+        executor.fail_next_submit = True
+
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            await lock.acquire()
+        release_executor.set()
+        blocker.result(timeout=5)
+        # The pool has one worker, so it took the call queued behind the blocker before it ran this one.
+        executor.submit(threading.get_ident).result(timeout=5)
+
+        assert (lock.is_locked, lock.lock_counter) == (False, 0)
+        assert_file_lock_state(str(tmp_path / "a"), available=True)
